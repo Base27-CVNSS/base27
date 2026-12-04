@@ -1,0 +1,99 @@
+name: Static site CI and Pages
+on:
+  push:
+    branches: [main, ci/static-pages]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check HTML and JavaScript
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.active = False
+                  self.scripts = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'script' and not dict(attrs).get('src'):
+                      self.active = True
+                      self.scripts.append('')
+              def handle_data(self, data):
+                  if self.active:
+                      self.scripts[-1] += data
+              def handle_endtag(self, tag):
+                  if tag == 'script':
+                      self.active = False
+          html = Path('index.html').read_text(encoding='utf-8')
+          assert '<!doctype html>' in html.lower()
+          p = Parser()
+          p.feed(html)
+          assert p.scripts, 'No inline scripts found'
+          for i, script in enumerate(p.scripts):
+              Path(f'/tmp/base27-{i}.js').write_text(script, encoding='utf-8')
+          PY
+          for script in /tmp/base27-*.js; do node --check "$script"; done
+      - name: Run browser audit
+        run: |
+          npm install --prefix "$RUNNER_TEMP/base27-test" --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/base27-test/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/base27-test/node_modules" node <<'JS'
+          const { chromium } = require('playwright');
+          const { pathToFileURL } = require('node:url');
+          (async () => {
+            const browser = await chromium.launch();
+            try {
+              const page = await browser.newPage();
+              const errors = [];
+              page.on('pageerror', error => errors.push(error.message));
+              await page.goto(pathToFileURL(process.cwd() + '/index.html').href);
+              const results = await page.evaluate(() => runStrictAudit());
+              console.log(JSON.stringify(results, null, 2));
+              if (results.length < 4 || results.some(r => !r.ok) || errors.length) {
+                throw new Error('Audit or browser failure: ' + errors.join('; '));
+              }
+            } finally { await browser.close(); }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+      - name: Package static site
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: _site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
